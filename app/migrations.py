@@ -6,6 +6,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from app.db import Base, get_engine
+import app.schemes_dir.models  # noqa: F401 - register permanent Schemes Directory tables
 
 MIGRATIONS: list[dict] = [
     {

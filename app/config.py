@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -74,6 +75,14 @@ class Settings(BaseSettings):
 
     # Publication policy: never auto-publish by default.
     auto_approve_official_confirmed: bool = False
+
+    # Permanent Schemes Directory & BECCI Engine Adapter (server-side only; never exposed to browser)
+    becci_engine_api_base_url: str = Field(default="", validation_alias="BECCI_ENGINE_API_BASE_URL")
+    becci_engine_api_key: str = Field(default="", validation_alias="BECCI_ENGINE_API_KEY")
+    becci_engine_api_secret: str = Field(default="", validation_alias="BECCI_ENGINE_API_SECRET")
+    becci_engine_webhook_secret: str = Field(default="", validation_alias="BECCI_ENGINE_WEBHOOK_SECRET")
+    becci_engine_sync_enabled: bool = Field(default=True, validation_alias="BECCI_ENGINE_SYNC_ENABLED")
+    scheme_assets_dir: str = str(Path(__file__).resolve().parent.parent / "data" / "scheme_assets")
 
     # Retention
     raw_capture_retention_days: int = 90

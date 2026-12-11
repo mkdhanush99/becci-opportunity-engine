@@ -10,6 +10,9 @@ from app.api.crawler import router as crawler_router
 from app.api.member import router as member_router
 from app.api.public import router as public_router
 from app.api.webhooks import router as webhooks_router
+from app.schemes_dir.router import admin_router as schemes_dir_admin_router
+from app.schemes_dir.router import public_router as schemes_dir_public_router
+from app.schemes_dir.seeds import seed_directory_taxonomy
 from app.config import get_settings
 from app.db import Base, get_engine, session_scope
 from app.matching.engine import get_or_create_matching_config
@@ -32,6 +35,7 @@ async def lifespan(app: FastAPI):
         seed_verified_schemes(session)
         seed_admin_user(session, username="admin", password="BecciAdmin2026!")
         get_or_create_matching_config(session)
+        seed_directory_taxonomy(session)
 
     # Start 24/7 autonomous background scheduler
     start_scheduler()
@@ -74,6 +78,8 @@ app.include_router(crawler_router)
 app.include_router(member_router)
 app.include_router(admin_router)
 app.include_router(webhooks_router)
+app.include_router(schemes_dir_public_router)
+app.include_router(schemes_dir_admin_router)
 
 # Mount Web Portal Preview UI
 STATIC_INDEX = Path(__file__).parent / "static" / "index.html"
