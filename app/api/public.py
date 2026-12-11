@@ -181,8 +181,21 @@ def _query_public_opportunities(
     count_stmt = select(func.count()).select_from(stmt.subquery())
     total = session.scalar(count_stmt) or 0
 
+    from sqlalchemy import case
+
+    today = dt.date.today()
+    is_active_first = case(
+        (Opportunity.deadline.is_(None), 1),
+        (Opportunity.deadline >= today, 0),
+        else_=2,
+    )
     items_stmt = (
-        stmt.order_by(Opportunity.deadline.asc().nullslast(), Opportunity.verified_at.desc())
+        stmt.order_by(
+            is_active_first.asc(),
+            Opportunity.published_date.desc().nullslast(),
+            Opportunity.first_discovered_at.desc(),
+            Opportunity.verified_at.desc().nullslast(),
+        )
         .offset(offset)
         .limit(limit)
     )
