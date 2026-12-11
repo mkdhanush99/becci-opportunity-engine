@@ -722,41 +722,131 @@ def parse_gem_html_cards(html: str, base_url: str = "https://bidplus.gem.gov.in"
 
 
 def gem_public_bids(source: Source, ctx: ScanContext) -> list[ExtractedItem]:
-    """Discovers active public bids from GeM (bidplus.gem.gov.in) and enriches from official Bid PDFs."""
-    res = ctx.http.get(source.url)
-    html = res.text
-    ctx.capture(source.url, res.final_url, "http", res.status, visible_text(html))
+    """Discovers active public bids from GeM (bidplus.gem.gov.in) with multi-page pagination and PDF enrichment."""
+    import httpx
 
-    m_csrf = re.search(r"'csrf_bd_gem_nk'\s*:\s*'([a-f0-9]+)'", html)
+    max_items = int(source.config.get("max_items", 150))
+    max_pages = int(source.config.get("max_pages", 15))
+    max_pdfs = int(source.config.get("max_pdfs", 3))
+    sort_by = source.config.get("sort", "Bid-Start-Date-Latest")
+
     docs: list[dict] = []
-    max_items = int(source.config.get("max_items", 6))
-    max_pdfs = int(source.config.get("max_pdfs", 4))
-    sort_by = source.config.get("sort", "Bid-End-Date-Latest")
+    seen_bid_ids: set[str] = set()
+    html = ""
+    final_url = source.url
+    use_direct_client = False
 
-    if m_csrf:
-        csrf = m_csrf.group(1)
-        payload = {
-            "page": 1,
-            "param": {"searchBid": source.config.get("search_keyword", ""), "searchType": "fullText"},
-            "filter": {
-                "bidStatusType": "ongoing_bids",
-                "byType": "all",
-                "highBidValue": "",
-                "byEndDate": {"from": "", "to": ""},
-                "sort": sort_by,
-            },
+    try:
+        res = ctx.http.get(source.url)
+        html = res.text
+        final_url = res.final_url
+        ctx.capture(source.url, final_url, "http", res.status, visible_text(html)[:100_000])
+    except FetchError as first_err:
+        # Check robots.txt & domain policy before using standard browser-header HTTP/1.1 session
+        ctx.http.check_allowed(source.url)
+        ctx.step("gem.http_session_fallback", reason=str(first_err)[:160])
+        use_direct_client = True
+
+    if use_direct_client:
+        gem_headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-IN,en;q=0.9",
         }
-        try:
-            post_res = ctx.http.post(
-                "https://bidplus.gem.gov.in/all-bids-data",
-                data={"payload": json.dumps(payload), "csrf_bd_gem_nk": csrf},
-                headers={"X-Requested-With": "XMLHttpRequest", "Referer": res.final_url},
-            )
-            data = json.loads(post_res.text)
-            docs = data.get("response", {}).get("response", {}).get("docs", [])
-            ctx.step("gem.json_search_ok", total_found=data.get("response", {}).get("response", {}).get("numFound", 0), batch=len(docs))
-        except Exception as e:
-            ctx.step("gem.json_search_fallback", error=str(e)[:200])
+        with httpx.Client(timeout=20.0, follow_redirects=True, headers=gem_headers) as client:
+            r0 = client.get(source.url)
+            html = r0.text
+            final_url = str(r0.url)
+            ctx.capture(source.url, final_url, "http", r0.status_code, visible_text(html)[:100_000])
+            m_csrf = re.search(r"'csrf_bd_gem_nk'\s*:\s*'([a-f0-9]+)'", html)
+            if m_csrf:
+                csrf = m_csrf.group(1)
+                total_found = 0
+                for page_num in range(1, max_pages + 1):
+                    if len(docs) >= max_items:
+                        break
+                    payload = {
+                        "page": page_num,
+                        "param": {"searchBid": source.config.get("search_keyword", ""), "searchType": "fullText"},
+                        "filter": {
+                            "bidStatusType": "ongoing_bids",
+                            "byType": "all",
+                            "highBidValue": "",
+                            "byEndDate": {"from": "", "to": ""},
+                            "sort": sort_by,
+                        },
+                    }
+                    try:
+                        pr = client.post(
+                            "https://bidplus.gem.gov.in/all-bids-data",
+                            data={"payload": json.dumps(payload), "csrf_bd_gem_nk": csrf},
+                            headers={**gem_headers, "X-Requested-With": "XMLHttpRequest", "Referer": final_url},
+                        )
+                        data = pr.json()
+                        resp_body = data.get("response", {}).get("response", {})
+                        total_found = resp_body.get("numFound", total_found)
+                        page_docs = resp_body.get("docs", [])
+                        if not page_docs:
+                            break
+                        added_this_page = 0
+                        for d in page_docs:
+                            bid_key = str(d.get("b_id")[0] if isinstance(d.get("b_id"), list) and d.get("b_id") else d.get("b_id") or d.get("b_bid_number"))
+                            if bid_key not in seen_bid_ids:
+                                seen_bid_ids.add(bid_key)
+                                docs.append(d)
+                                added_this_page += 1
+                        if added_this_page == 0:
+                            break
+                    except Exception as e:
+                        ctx.step("gem.json_search_fallback", page=page_num, error=str(e)[:200])
+                        break
+                if docs:
+                    ctx.step("gem.json_search_ok", total_found=total_found, batch=len(docs), pages_scanned=min(max_pages, (len(docs) + 9) // 10))
+    else:
+        m_csrf = re.search(r"'csrf_bd_gem_nk'\s*:\s*'([a-f0-9]+)'", html)
+        if m_csrf:
+            csrf = m_csrf.group(1)
+            total_found = 0
+            for page_num in range(1, max_pages + 1):
+                if len(docs) >= max_items:
+                    break
+                payload = {
+                    "page": page_num,
+                    "param": {"searchBid": source.config.get("search_keyword", ""), "searchType": "fullText"},
+                    "filter": {
+                        "bidStatusType": "ongoing_bids",
+                        "byType": "all",
+                        "highBidValue": "",
+                        "byEndDate": {"from": "", "to": ""},
+                        "sort": sort_by,
+                    },
+                }
+                try:
+                    post_res = ctx.http.post(
+                        "https://bidplus.gem.gov.in/all-bids-data",
+                        data={"payload": json.dumps(payload), "csrf_bd_gem_nk": csrf},
+                        headers={"X-Requested-With": "XMLHttpRequest", "Referer": final_url},
+                    )
+                    data = json.loads(post_res.text)
+                    resp_body = data.get("response", {}).get("response", {})
+                    total_found = resp_body.get("numFound", total_found)
+                    page_docs = resp_body.get("docs", [])
+                    if not page_docs:
+                        break
+                    added_this_page = 0
+                    for d in page_docs:
+                        bid_key = str(d.get("b_id")[0] if isinstance(d.get("b_id"), list) and d.get("b_id") else d.get("b_id") or d.get("b_bid_number"))
+                        if bid_key not in seen_bid_ids:
+                            seen_bid_ids.add(bid_key)
+                            docs.append(d)
+                            added_this_page += 1
+                    if added_this_page == 0:
+                        break
+                except Exception as e:
+                    ctx.step("gem.json_search_fallback", page=page_num, error=str(e)[:200])
+                    break
+            if docs:
+                ctx.step("gem.json_search_ok", total_found=total_found, batch=len(docs), pages_scanned=min(max_pages, (len(docs) + 9) // 10))
 
     if not docs:
         docs = parse_gem_html_cards(html)
@@ -772,7 +862,7 @@ def gem_public_bids(source: Source, ctx: ScanContext) -> list[ExtractedItem]:
         b_id = doc.get("b_id")[0] if isinstance(doc.get("b_id"), list) and doc.get("b_id") else doc.get("b_id")
         b_type = doc.get("b_bid_type")[0] if isinstance(doc.get("b_bid_type"), list) and doc.get("b_bid_type") else 1
         pdf_str = ""
-        if b_id and int(b_type or 1) == 1 and pdfs_fetched < max_pdfs:
+        if b_id and int(b_type or 1) == 1 and pdfs_fetched < max_pdfs and not use_direct_client:
             pdf_url = f"https://bidplus.gem.gov.in/showbidDocument/{b_id}"
             try:
                 r_pdf = ctx.http.get(pdf_url)
@@ -1420,6 +1510,145 @@ def sidbi_tenders(source: Source, ctx: ScanContext) -> list[ExtractedItem]:
     return items
 
 
+# --------------------------------------------------------------------------- 8. Reserve Bank of India (RBI) Tenders Parser
+RBI_NON_BID_RE = re.compile(
+    r"^\s*(minutes\s+of\s+pre-?bid|cancellation\s+of\s+tender|corrigendum\s*-?\s*extension\s+only|pre-?bid\s+meeting\s+minutes)",
+    re.I,
+)
+
+
+def parse_rbi_tender_rows(html: str, base_url: str = "https://www.rbi.org.in/Scripts/BS_ViewTenders.aspx") -> list[ExtractedItem]:
+    """Parses active Reserve Bank of India procurement tenders from BS_ViewTenders.aspx."""
+    s = soup_of(html)
+    items: list[ExtractedItem] = []
+    seen_ids: set[str] = set()
+
+    for tr in s.select("table.tablebg tr"):
+        tds = tr.find_all("td")
+        if len(tds) < 3:
+            continue
+        pub_raw = clean_text(tds[0].get_text(" ", strip=True))
+        title = clean_text(tds[1].get_text(" ", strip=True))
+        close_raw = clean_text(tds[2].get_text(" ", strip=True))
+
+        if not title or title.lower() in ("tender for", "title"):
+            continue
+
+        a = tds[1].find("a", href=True)
+        href = a["href"] if a else ""
+        detail_url = safe_link(href, base_url) or base_url
+        m_id = re.search(r"Id=(\d+)", href, re.I)
+        rbi_id = m_id.group(1) if m_id else re.sub(r"[^a-z0-9]+", "-", title.lower())[:50]
+        if rbi_id in seen_ids:
+            continue
+        seen_ids.add(rbi_id)
+
+        if RBI_NON_BID_RE.search(title):
+            items.append(
+                ExtractedItem(
+                    external_key=f"skip:rbi:{rbi_id}",
+                    title=title,
+                    original_url=detail_url,
+                    raw_text=f"RBI Notice | {pub_raw} | {title} | {close_raw}",
+                    skip_reason="Pre-bid minutes or cancellation notice rather than active invitation to bid",
+                )
+            )
+            continue
+
+        pub_d = parse_date(pub_raw)
+        close_d = parse_date(close_raw)
+        ref_no = f"RBI/TND/{rbi_id}"
+        t_cat = "Works" if re.search(r"\b(renovation|civil|construction|electrical|plumbing|painting|repair|quarters|building)\b", title, re.I) else (
+            "Goods" if re.search(r"\b(supply|laptop|desktop|computer|printer|furniture|equipment|procurement|server)\b", title, re.I) else "Services"
+        )
+        sector = classify_sector(
+            title,
+            product_category=title,
+            tender_category=t_cat,
+            title=title,
+            buyer_text="Reserve Bank of India",
+        )
+        state, city, loc_type = classify_geography(title, org_chain="Reserve Bank of India")
+        t_status = evaluate_tender_status(close_d, pub_d)
+        raw_text = f"Reserve Bank of India Official Tender | Ref: {ref_no} | Title: {title} | Published: {pub_raw} | Last Date: {close_raw}"
+        elig_intel = extract_eligibility_intelligence(raw_text)
+
+        fields: dict = {
+            "routed_category": "tender",
+            "tender_id": f"rbi:{rbi_id}",
+            "reference_number": ref_no,
+            "issuing_organisation": "Reserve Bank of India (RBI)",
+            "department": "Reserve Bank of India — Estate / Procurement Department",
+            "tender_category": t_cat,
+            "product_category": title[:200],
+            "industry": sector,
+            "sector": sector,
+            "state": state,
+            "city": city,
+            "location_type": loc_type,
+            "estimated_value": NOT_PUBLISHED,
+            "emd_amount": NOT_PUBLISHED,
+            "tender_fee": NOT_PUBLISHED,
+            "pre_bid_details": NOT_PUBLISHED,
+            "turnover_requirement": elig_intel["turnover_conditions"],
+            "experience_requirement": elig_intel["experience_conditions"],
+            "experience": elig_intel["experience_conditions"],
+            "msme_preference": elig_intel["msme_eligibility"],
+            "eligibility_intelligence": elig_intel,
+            "required_registrations": elig_intel["required_registrations"],
+            "eligibility": "Eligible contractors/suppliers as specified in the official RBI tender notice and MSTC e-tender document.",
+            "financial_details": f"Estimated Value: {NOT_PUBLISHED}; EMD: {NOT_PUBLISHED}",
+            "application_method": "Online / e-Tender submission via RBI Tenders & MSTC portal as specified in notice",
+            "tender_status": t_status,
+        }
+        if pub_d:
+            fields["published_date"] = pub_d.isoformat()
+            fields["opening_date"] = pub_d.isoformat()
+        if close_d:
+            fields["deadline"] = close_d.isoformat()
+
+        claims = [
+            Claim("title", title, f"Tender For: {title}"),
+            Claim("issuing_organisation", "Reserve Bank of India (RBI)", "Official Website of Reserve Bank of India — Tenders"),
+            Claim("reference_number", ref_no, f"RBI Tender ID {rbi_id}"),
+        ]
+        if pub_d:
+            claims.append(Claim("published_date", pub_d.isoformat(), f"Publishing Date: {pub_raw}"))
+        if close_d:
+            claims.append(Claim("deadline", close_d.isoformat(), f"Last Date: {close_raw}"))
+
+        items.append(
+            ExtractedItem(
+                external_key=f"rbi-tender:{rbi_id}",
+                title=title,
+                original_url=detail_url,
+                application_url=detail_url,
+                raw_text=raw_text,
+                fields=fields,
+                claims=claims,
+                subcategory=t_cat.lower(),
+            )
+        )
+    return items
+
+
+def rbi_tenders(source: Source, ctx: ScanContext) -> list[ExtractedItem]:
+    """Discovers latest live Reserve Bank of India (RBI) tenders across India."""
+    res = ctx.http.get(source.url)
+    html = res.text
+    ctx.capture(source.url, res.final_url, "http", res.status, visible_text(html)[:150_000])
+    items = parse_rbi_tender_rows(html, res.final_url)
+    max_items = int(source.config.get("max_items", 120))
+    items = items[:max_items]
+    ctx.step(
+        "rbi_tenders.parsed",
+        total_rows=len(items),
+        active_tenders=sum(1 for i in items if not i.skip_reason),
+        skipped_notices=sum(1 for i in items if i.skip_reason),
+    )
+    return items
+
+
 class TenderScout(BaseAgent):
     agent_id = "tender_scout"
     name = "Tender Scout"
@@ -1433,6 +1662,7 @@ class TenderScout(BaseAgent):
         "gem_public_bids": gem_public_bids,
         "cppp_eprocure": cppp_eprocure,
         "sidbi_tenders": sidbi_tenders,
+        "rbi_tenders": rbi_tenders,
     }
 
     def validate(self, item: ExtractedItem) -> list[str]:

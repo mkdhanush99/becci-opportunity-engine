@@ -15,7 +15,7 @@ from app.pipeline.extraction import ExtractedItem
 class AgentConfig:
     category: str
     mandatory_fields: list[str]
-    max_items_per_scan: int = 50
+    max_items_per_scan: int = 250
     max_documents_per_scan: int = 5
     subcategories: list[str] = field(default_factory=list)
 

@@ -181,13 +181,18 @@ def test_deadline_monitoring_states():
 
 
 def test_corrigendum_extension_and_cancellation_lifecycle():
+    today = dt.date.today()
+    d_open = today + dt.timedelta(days=15)
+    d_open_next = d_open + dt.timedelta(days=1)
+    d_ext = today + dt.timedelta(days=30)
+    d_ext_next = d_ext + dt.timedelta(days=1)
     with session_scope() as session:
         src = session.get(Source, "cppp-eprocure")
         entry = {
             "title": "Supply and Installation of Medical Laparoscopic Surgery Set",
             "reference_number": "PI(EP)/26-27/G/02/99",
-            "closing_raw": "01-Dec-2026",
-            "opening_raw": "02-Dec-2026",
+            "closing_raw": d_open.strftime("%d-%b-%Y"),
+            "opening_raw": d_open_next.strftime("%d-%b-%Y"),
             "detail_url": None,
         }
         item1 = build_cppp_item(entry, detail_kv={"Tender ID": "2026_HLTH_999_1"})
@@ -199,13 +204,13 @@ def test_corrigendum_extension_and_cancellation_lifecycle():
         assert saved1.tender_detail is not None
         assert saved1.tender_detail.tender_status == "open"
 
-        # Now a corrigendum extends the closing date to 15-Dec-2026
+        # Now a corrigendum extends the closing date
         corrs_ext = [
             {
                 "title": "Date Extended for Laparoscopic Surgery Set",
                 "reference_number": "PI(EP)/26-27/G/02/99",
-                "closing_raw": "15-Dec-2026",
-                "opening_raw": "16-Dec-2026",
+                "closing_raw": d_ext.strftime("%d-%b-%Y"),
+                "opening_raw": d_ext_next.strftime("%d-%b-%Y"),
             }
         ]
         item2 = build_cppp_item(entry, detail_kv={"Tender ID": "2026_HLTH_999_1"}, corrigendums=corrs_ext)
@@ -215,7 +220,7 @@ def test_corrigendum_extension_and_cancellation_lifecycle():
         session.flush()
         assert action2 == "updated"
         assert saved2.id == saved1.id
-        assert saved2.deadline == dt.date(2026, 12, 15)
+        assert saved2.deadline == d_ext
         assert saved2.tender_detail.tender_status == "extended"
         assert len(saved2.tender_detail.corrigendum_history) >= 1
         assert len(saved2.versions) == 2
@@ -225,8 +230,8 @@ def test_corrigendum_extension_and_cancellation_lifecycle():
             {
                 "title": "Tender Cancelled due to administrative reasons",
                 "reference_number": "PI(EP)/26-27/G/02/99",
-                "closing_raw": "15-Dec-2026",
-                "opening_raw": "16-Dec-2026",
+                "closing_raw": d_ext.strftime("%d-%b-%Y"),
+                "opening_raw": d_ext_next.strftime("%d-%b-%Y"),
             }
         ]
         item3 = build_cppp_item(entry, detail_kv={"Tender ID": "2026_HLTH_999_1"}, corrigendums=corrs_cancel)

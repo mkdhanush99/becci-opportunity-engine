@@ -326,6 +326,158 @@ def appsc_notifications(source: Source, ctx: ScanContext) -> list[ExtractedItem]
     return items
 
 
+def upsc_active_exams(source: Source, ctx: ScanContext) -> list[ExtractedItem]:
+    """Discovers live Union Public Service Commission (UPSC) active examinations & recruitments."""
+    res = ctx.http.get(source.url)
+    html = res.text
+    ctx.capture(source.url, res.final_url, "http", res.status, visible_text(html)[:150_000])
+    s = soup_of(html)
+    items: list[ExtractedItem] = []
+    seen: set[str] = set()
+
+    for tr in s.select("table tr"):
+        tds = tr.find_all("td")
+        if len(tds) < 4:
+            continue
+        title = clean_text(tds[0].get_text(" ", strip=True))
+        notice_no = clean_text(tds[1].get_text(" ", strip=True))
+        exam_date_raw = clean_text(tds[2].get_text(" ", strip=True))
+        deadline_raw = clean_text(tds[3].get_text(" ", strip=True))
+
+        if not title or title.lower() == "examination name":
+            continue
+
+        a = tds[0].find("a", href=True)
+        href = a["href"] if a else ""
+        detail_url = safe_link(href, res.final_url) or res.final_url
+        slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:70]
+        if slug in seen:
+            continue
+        seen.add(slug)
+
+        ref_no = notice_no if notice_no and notice_no not in ("—", "-", "NA", "N/A") else f"UPSC/{slug[:24].upper()}"
+        dl_date = parse_date(deadline_raw) if deadline_raw and deadline_raw.upper() != "NA" else None
+        ev_date = parse_date(exam_date_raw) if exam_date_raw and exam_date_raw.upper() != "NA" else None
+
+        fields: dict = {
+            "reference_number": ref_no,
+            "issuing_organisation": "Union Public Service Commission (UPSC)",
+            "state": "National",
+            "location_type": "national",
+            "industry": "Government & Public Administration",
+            "eligibility": "Indian citizens meeting age, educational qualification, and OBC/SC/ST relaxation norms specified in official UPSC notification.",
+            "application_method": "Online application via UPSC OTR Portal (upsconline.nic.in)",
+        }
+        if dl_date:
+            fields["deadline"] = dl_date.isoformat()
+        if ev_date:
+            fields["event_date"] = ev_date.isoformat()
+
+        claims = [
+            Claim("title", title, f"Examination Name: {title}"),
+            Claim("reference_number", ref_no, f"Examination Notice No.: {notice_no}"),
+            Claim("issuing_organisation", "Union Public Service Commission (UPSC)", "UPSC Active Examinations"),
+        ]
+        if dl_date:
+            claims.append(Claim("deadline", dl_date.isoformat(), f"Last date for submission: {deadline_raw}"))
+        if ev_date:
+            claims.append(Claim("event_date", ev_date.isoformat(), f"Date of Commencement: {exam_date_raw}"))
+
+        raw_text = f"UPSC Active Examination | {title} | Notice: {ref_no} | Exam Date: {exam_date_raw} | Last Date: {deadline_raw}"
+        items.append(
+            ExtractedItem(
+                external_key=f"upsc:{slug}",
+                title=title,
+                original_url=detail_url,
+                application_url="https://upsconline.nic.in/",
+                raw_text=raw_text,
+                fields=fields,
+                claims=claims,
+                subcategory="central_government",
+            )
+        )
+
+    ctx.step("upsc.active_exams_parsed", count=len(items))
+    return items
+
+
+ISRO_SKIP_RE = re.compile(
+    r"\b(admit\s+card|results?\s+of|selection\s+panel|wait\s*list|answer\s+key|score\s+card|shortlisted\s+candidates|schedule\s+of\s+interview|skill\s+test)\b",
+    re.I,
+)
+
+
+def isro_careers(source: Source, ctx: ScanContext) -> list[ExtractedItem]:
+    """Discovers live recruitment notifications from Indian Space Research Organisation (ISRO)."""
+    res = ctx.http.get(source.url)
+    html = res.text
+    ctx.capture(source.url, res.final_url, "http", res.status, visible_text(html)[:150_000])
+    s = soup_of(html)
+    items: list[ExtractedItem] = []
+    seen_keys: set[str] = set()
+
+    for tr in s.select("table tr"):
+        a = tr.find("a", href=True)
+        txt = clean_text(tr.get_text(" ", strip=True))
+        if not txt or len(txt) < 18 or not a:
+            continue
+        href = a["href"]
+        detail_url = safe_link(href, res.final_url) or res.final_url
+        key_slug = re.sub(r"[^a-z0-9]+", "-", (href + "-" + txt[:45]).lower()).strip("-")[:70]
+        if key_slug in seen_keys:
+            continue
+        seen_keys.add(key_slug)
+
+        if ISRO_SKIP_RE.search(txt):
+            items.append(
+                ExtractedItem(
+                    external_key=f"skip:isro:{key_slug}",
+                    title=txt[:220],
+                    original_url=detail_url,
+                    raw_text=txt,
+                    skip_reason="Result, admit card, or interview schedule notice rather than active vacancy",
+                )
+            )
+            continue
+
+        m_ref = re.search(r"Advt\.?\s*No\.?\s*([A-Z0-9:/().-]+)", txt, re.I)
+        ref_no = m_ref.group(1).strip(".:") if m_ref else f"ISRO/{key_slug[:24].upper()}"
+        pub_d = parse_date(txt)
+
+        fields: dict = {
+            "reference_number": ref_no,
+            "issuing_organisation": "Indian Space Research Organisation (ISRO) — Dept. of Space",
+            "state": "National",
+            "location_type": "national",
+            "industry": "Aerospace, Defence & Scientific Research",
+            "eligibility": "Refer to official ISRO/DOS advertisement for engineering/scientific qualifications and OBC/SC/ST age relaxations.",
+            "application_method": "Online application via official ISRO Careers portal (www.isro.gov.in/Careers.html)",
+        }
+        if pub_d:
+            fields["published_date"] = pub_d.isoformat()
+
+        claims = [
+            Claim("title", txt[:220], txt[:220]),
+            Claim("reference_number", ref_no, f"ISRO Reference: {ref_no}"),
+            Claim("issuing_organisation", "Indian Space Research Organisation (ISRO) — Dept. of Space", "ISRO Careers Portal"),
+        ]
+        items.append(
+            ExtractedItem(
+                external_key=f"isro:{key_slug}",
+                title=txt[:220],
+                original_url=detail_url,
+                application_url=detail_url,
+                raw_text=f"ISRO Recruitment Notification | {txt}",
+                fields=fields,
+                claims=claims,
+                subcategory="central_government",
+            )
+        )
+
+    ctx.step("isro.careers_parsed", total=len(items), active=sum(1 for i in items if not i.skip_reason))
+    return items
+
+
 class JobScout(BaseAgent):
     agent_id = "job_scout"
     name = "Job Scout"
@@ -337,6 +489,8 @@ class JobScout(BaseAgent):
         "tgpsc_whats_new": tgpsc_whats_new,
         "mpsc_advertisements": mpsc_advertisements,
         "appsc_notifications": appsc_notifications,
+        "upsc_active_exams": upsc_active_exams,
+        "isro_careers": isro_careers,
     }
 
     def validate(self, item: ExtractedItem) -> list[str]:

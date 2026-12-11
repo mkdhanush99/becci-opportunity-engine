@@ -13,6 +13,7 @@ from app.pipeline.extraction import (
     Claim,
     ExtractedItem,
     clean_text,
+    parse_date,
     soup_of,
     visible_text,
 )
@@ -141,10 +142,196 @@ def sidbi_schemes(source: Source, ctx: ScanContext) -> list[ExtractedItem]:
     return items
 
 
+def nsp_scholarships(source: Source, ctx: ScanContext) -> list[ExtractedItem]:
+    """Discovers live Central & State Scholarship Schemes from National Scholarship Portal (scholarships.gov.in)."""
+    res = ctx.http.get(source.url)
+    html = res.text
+    ctx.capture(source.url, res.final_url, "http", res.status, visible_text(html)[:150_000])
+    s = soup_of(html)
+    items: list[ExtractedItem] = []
+    seen_keys: set[str] = set()
+    skip_headers = {"students", "institute", "officers", "public", "about nsp"}
+
+    for acc in s.select(".accordion-item"):
+        header_el = acc.select_one(".accordion-header button, .accordion-header")
+        ministry = clean_text(header_el.get_text(" ", strip=True)) if header_el else ""
+        if not ministry or ministry.lower() in skip_headers:
+            continue
+
+        body = acc.select_one(".accordion-body")
+        if not body:
+            continue
+
+        for row in body.select(".row"):
+            h6 = row.find("h6")
+            if not h6:
+                continue
+            title = clean_text(h6.get_text(" ", strip=True))
+            if not title or len(title) < 10:
+                continue
+
+            slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:72]
+            if slug in seen_keys:
+                continue
+            seen_keys.add(slug)
+
+            spans = [clean_text(sp.get_text(" ", strip=True)) for sp in row.find_all("span")]
+            open_raw = ""
+            close_raw = ""
+            is_closed_badge = False
+            for sp in spans:
+                m_open = re.search(r"Open\s+from\s*:\s*([0-9-]+)", sp, re.I)
+                if m_open:
+                    open_raw = m_open.group(1)
+                m_close = re.search(r"Student\s+Application\s+(?:Open\s+till|Closed\s+on)\s*:\s*([0-9-]+)", sp, re.I)
+                if m_close:
+                    close_raw = m_close.group(1)
+                    if "closed on" in sp.lower():
+                        is_closed_badge = True
+
+            open_d = parse_date(open_raw)
+            close_d = parse_date(close_raw)
+
+            spec_url = None
+            docs: list[dict] = []
+            for a in row.find_all("a", href=True):
+                href = a["href"].strip()
+                label = clean_text(a.get_text(" ", strip=True))
+                if href and href.lower() != "null" and "not_available" not in href.lower():
+                    full_u = safe_link(href, res.final_url)
+                    if full_u:
+                        docs.append({"title": label or "Scheme Guideline", "url": full_u})
+                        if "spec" in label.lower() and not spec_url:
+                            spec_url = full_u
+
+            obc_text = f"{ministry} {title}".lower()
+            is_obc = any(k in obc_text for k in ("obc", "backward classes", "ebc", "dnt", "yasasvi"))
+            bc_rel = "obc_bc_exclusive" if is_obc else "general"
+
+            fields: dict = {
+                "issuing_organisation": ministry,
+                "state": "National",
+                "location_type": "national",
+                "industry": "Education and training",
+                "bc_relevance": bc_rel,
+                "beneficiary_type": "Students (OBC / EBC / DNT)" if is_obc else "Students (Merit / Welfare)",
+                "eligibility": f"Notified by {ministry} on National Scholarship Portal (Academic Year 2026-27). Refer to official NSP scheme specifications.",
+                "financial_details": "Direct Benefit Transfer (DBT) scholarship assistance via PFMS / National Scholarship Portal.",
+                "application_method": "Online One-Time Registration (OTR) & Application via scholarships.gov.in",
+            }
+            if open_d:
+                fields["published_date"] = open_d.isoformat()
+                fields["opening_date"] = open_d.isoformat()
+            if close_d:
+                fields["deadline"] = close_d.isoformat()
+
+            claims = [
+                Claim("title", title, f"NSP Scheme: {title}"),
+                Claim("issuing_organisation", ministry, f"Ministry / Department: {ministry}"),
+            ]
+            if open_d:
+                claims.append(Claim("opening_date", open_d.isoformat(), f"Scheme Open from: {open_raw}"))
+            if close_d:
+                claims.append(Claim("deadline", close_d.isoformat(), f"Student Application {'Closed on' if is_closed_badge else 'Open till'}: {close_raw}"))
+
+            raw_text = f"National Scholarship Portal (2026-27) | {ministry} | {title} | " + " | ".join(spans)
+            items.append(
+                ExtractedItem(
+                    external_key=f"nsp-2026:{slug}",
+                    title=title,
+                    original_url=spec_url or res.final_url,
+                    application_url="https://scholarships.gov.in/ApplicationForm/",
+                    raw_text=raw_text[:8000],
+                    fields=fields,
+                    claims=claims,
+                    documents=docs,
+                    subcategory="scholarship",
+                )
+            )
+
+    ctx.step("nsp.scholarships_parsed", count=len(items))
+    return items
+
+
+def birac_grants(source: Source, ctx: ScanContext) -> list[ExtractedItem]:
+    """Discovers official startup, biotech, and innovation grant Calls for Proposals from DBT-BIRAC."""
+    res = ctx.http.get(source.url)
+    html = res.text
+    ctx.capture(source.url, res.final_url, "http", res.status, visible_text(html)[:150_000])
+    s = soup_of(html)
+    items: list[ExtractedItem] = []
+    seen_ids: set[str] = set()
+    max_items = int(source.config.get("max_items", 25))
+    current_section = "Current Call"
+
+    for tr in s.select("table tr"):
+        hdr_txt = clean_text(tr.get_text(" ", strip=True))
+        if "previous calls" in hdr_txt.lower():
+            current_section = "Recent Call"
+            continue
+        if "current calls" in hdr_txt.lower():
+            current_section = "Current Call"
+            continue
+
+        tds = tr.find_all("td")
+        if len(tds) < 2:
+            continue
+        title = clean_text(tds[1].get_text(" ", strip=True))
+        if not title or len(title) < 15:
+            continue
+        a = tds[1].find("a", href=True)
+        href = a["href"] if a else ""
+        detail_url = safe_link(href, res.final_url) or res.final_url
+        m_id = re.search(r"id=(\d+)", href, re.I)
+        cid = m_id.group(1) if m_id else re.sub(r"[^a-z0-9]+", "-", title.lower())[:50]
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+
+        dl_date = parse_date(title)
+        fields: dict = {
+            "issuing_organisation": "Biotechnology Industry Research Assistance Council (BIRAC) — Dept. of Biotechnology, Govt. of India",
+            "state": "National",
+            "location_type": "national",
+            "industry": "Biotech, DeepTech, Startups & R&D",
+            "beneficiary_type": "Startups, Incubators, MSMEs & Research Institutions",
+            "eligibility": "Indian startups, MSMEs, academic incubators, and research organizations as notified in official BIRAC Call for Proposals.",
+            "financial_details": "Grant-in-aid / Seed Funding / Innovation Fellowship as specified in the official BIRAC CFP document.",
+            "application_method": "Online proposal submission via official BIRAC portal (birac.nic.in)",
+        }
+        if dl_date:
+            fields["deadline"] = dl_date.isoformat()
+
+        claims = [
+            Claim("title", title, f"BIRAC {current_section}: {title}"),
+            Claim("issuing_organisation", "BIRAC — Department of Biotechnology, Govt. of India", "BIRAC Call For Proposals"),
+        ]
+        if dl_date:
+            claims.append(Claim("deadline", dl_date.isoformat(), f"Deadline noted in CFP title: {title}"))
+
+        items.append(
+            ExtractedItem(
+                external_key=f"birac-cfp:{cid}",
+                title=title[:240],
+                original_url=detail_url,
+                application_url=detail_url,
+                raw_text=f"BIRAC {current_section} | {title} | URL: {detail_url}",
+                fields=fields,
+                claims=claims,
+                subcategory="startup_funding",
+            )
+        )
+        if len(items) >= max_items:
+            break
+
+    ctx.step("birac.grants_parsed", count=len(items))
+    return items
+
+
 class FundingScout(BaseAgent):
     agent_id = "funding_scout"
     name = "Funding Scout"
-    description = "Discovers business finance, credit-linked schemes, and government subsidy programmes."
+    description = "Discovers business finance, credit-linked schemes, scholarships, and government subsidy programmes."
     config = AgentConfig(
         category="funding",
         mandatory_fields=["title", "original_url"],
@@ -153,10 +340,13 @@ class FundingScout(BaseAgent):
             "entrepreneurship_grant",
             "credit_linked_scheme",
             "msme_support",
-            "startup_funding"
+            "startup_funding",
+            "scholarship",
         ]
     )
     parsers = {
         "nbcfdc_schemes": nbcfdc_schemes,
         "sidbi_schemes": sidbi_schemes,
+        "nsp_scholarships": nsp_scholarships,
+        "birac_grants": birac_grants,
     }

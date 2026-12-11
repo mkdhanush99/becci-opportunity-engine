@@ -155,9 +155,14 @@ class Orchestrator:
 
                         opp = normalise_item(item, source, agent.agent_id, is_fixture=is_fixture)
 
-                        # Enforce BECCI regional scope: PAN-India (National/None), Andhra Pradesh, and Telangana ONLY
+                        # Preserve Pan-India coverage for Tenders & Jobs; apply 3-way regional scope (National/AP/Telangana) to state welfare schemes
                         allowed_states = getattr(self.settings, "target_states", ["National", "Andhra Pradesh", "Telangana"])
-                        if not is_fixture and opp.state and opp.state not in allowed_states:
+                        if (
+                            not is_fixture
+                            and opp.category not in ("tender", "job")
+                            and opp.state
+                            and opp.state not in allowed_states
+                        ):
                             ctx.step("item.geo_filtered", key=item.external_key, state=opp.state, title=opp.title[:60])
                             skipped_count += 1
                             continue
