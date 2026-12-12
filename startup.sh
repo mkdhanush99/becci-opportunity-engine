@@ -24,5 +24,13 @@ elif [ -f /home/data/becci.db ] && [ -f ./data/becci.db ]; then
   fi
 fi
 
-python -c "import multipart" 2>/dev/null || python -m pip install --no-cache-dir -q "python-multipart>=0.0.12"
-python -m uvicorn main:app --host 0.0.0.0 --port 8000
+# Persistent virtualenv on /home/data/venv (never wiped by ZipDeploy)
+if [ ! -x /home/data/venv/bin/uvicorn ]; then
+  echo "Installing dependencies into persistent /home/data/venv..."
+  python -m venv /home/data/venv
+  /home/data/venv/bin/pip install --no-cache-dir -q -r requirements.txt
+else
+  /home/data/venv/bin/python -c "import multipart" 2>/dev/null || /home/data/venv/bin/pip install --no-cache-dir -q "python-multipart>=0.0.12"
+fi
+
+exec /home/data/venv/bin/python -m uvicorn main:app --host 0.0.0.0 --port 8000
