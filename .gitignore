@@ -10,6 +10,8 @@ __pycache__/
 data/test_becci*
 data/*.db-shm
 data/*.db-wal
+data/*.bak*
+data/scheme_assets/
 .env
 .DS_Store
 

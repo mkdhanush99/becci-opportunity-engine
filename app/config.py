@@ -16,6 +16,8 @@ class Settings(BaseSettings):
 
     # Security
     secret_key: str = Field(default="CHANGE-ME-dev-only-secret", min_length=16)
+    admin_username: str = "admin"
+    admin_password: str = ""
     admin_token_ttl_minutes: int = 60 * 8
     cors_origins: list[str] = [
         "http://localhost:3000",

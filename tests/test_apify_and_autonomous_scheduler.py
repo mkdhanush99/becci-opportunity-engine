@@ -137,7 +137,7 @@ def test_apify_ingestion_malformed_item_routes_to_dlq():
 
 def test_admin_scheduler_status_endpoint():
     # Login as admin
-    login_res = client.post("/api/admin/auth/login", json={"username": "admin", "password": "BecciAdmin2026!"})
+    login_res = client.post("/api/admin/auth/login", json={"username": "admin", "password": "TestAdminPassword2026!"})
     assert login_res.status_code == 200
     token = login_res.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
@@ -156,7 +156,7 @@ def test_admin_scheduler_status_endpoint():
 
 
 def test_admin_dlq_endpoint():
-    login_res = client.post("/api/admin/auth/login", json={"username": "admin", "password": "BecciAdmin2026!"})
+    login_res = client.post("/api/admin/auth/login", json={"username": "admin", "password": "TestAdminPassword2026!"})
     token = login_res.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -167,7 +167,7 @@ def test_admin_dlq_endpoint():
 
 
 def test_admin_source_toggle():
-    login_res = client.post("/api/admin/auth/login", json={"username": "admin", "password": "BecciAdmin2026!"})
+    login_res = client.post("/api/admin/auth/login", json={"username": "admin", "password": "TestAdminPassword2026!"})
     token = login_res.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 

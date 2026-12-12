@@ -63,7 +63,7 @@ def test_deepseek_caching_and_usage_logging():
 
 
 def test_admin_ai_metrics_endpoint():
-    login_res = client.post("/api/admin/auth/login", json={"username": "admin", "password": "BecciAdmin2026!"})
+    login_res = client.post("/api/admin/auth/login", json={"username": "admin", "password": "TestAdminPassword2026!"})
     assert login_res.status_code == 200
     token = login_res.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}

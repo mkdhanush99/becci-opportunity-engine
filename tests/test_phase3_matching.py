@@ -266,7 +266,7 @@ def _register_and_login(email: str, password: str = "BecciMember2026!", name: st
 
 
 def _admin_headers() -> dict:
-    r = client.post("/api/admin/auth/login", json={"username": "admin", "password": "BecciAdmin2026!"})
+    r = client.post("/api/admin/auth/login", json={"username": "admin", "password": "TestAdminPassword2026!"})
     assert r.status_code == 200
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
 

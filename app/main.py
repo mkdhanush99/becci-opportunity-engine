@@ -18,7 +18,7 @@ from app.db import Base, get_engine, session_scope
 from app.matching.engine import get_or_create_matching_config
 from app.migrations import run_migrations
 from app.orchestrator.scheduler import start_scheduler, stop_scheduler
-from app.security.auth import seed_admin_user
+from app.security.auth import bootstrap_admin_user
 from app.seeds.schemes import seed_verified_schemes
 from app.seeds.sources import seed_sources
 
@@ -33,7 +33,7 @@ async def lifespan(app: FastAPI):
     with session_scope() as session:
         seed_sources(session)
         seed_verified_schemes(session)
-        seed_admin_user(session, username="admin", password="BecciAdmin2026!")
+        bootstrap_admin_user(session)
         get_or_create_matching_config(session)
         seed_directory_taxonomy(session)
 

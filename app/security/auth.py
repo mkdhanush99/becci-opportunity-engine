@@ -78,7 +78,9 @@ def require_role(min_role: AdminRole):
     return role_checker
 
 
-def seed_admin_user(session: Session, username: str = "admin", password: str = "BecciAdmin2026!", role: str = AdminRole.ADMIN):
+def seed_admin_user(session: Session, username: str = "admin", password: str = "", role: str = AdminRole.ADMIN):
+    if not password or len(password) < 8:
+        raise ValueError("Admin password must be provided via BECCI_ADMIN_PASSWORD (minimum 8 characters).")
     stmt = select(AdminUser).where(AdminUser.username == username)
     admin = session.scalars(stmt).first()
     if not admin:
@@ -96,6 +98,31 @@ def seed_admin_user(session: Session, username: str = "admin", password: str = "
         admin.active = True
         session.commit()
     return admin
+
+
+def bootstrap_admin_user(session: Session) -> AdminUser | None:
+    """Safely bootstraps admin credentials from environment variables without hardcoded secrets.
+
+    - In production (`BECCI_ENV=production`): fails fast if `BECCI_SECRET_KEY` is still the
+      development default or if no active admin exists and `BECCI_ADMIN_PASSWORD` is unset.
+    - In local development/test: seeds or updates the configured admin only when
+      `BECCI_ADMIN_PASSWORD` is explicitly provided in environment / `.env`.
+    """
+    settings = get_settings()
+    if settings.env.lower() == "production":
+        if settings.secret_key == "CHANGE-ME-dev-only-secret" or len(settings.secret_key) < 24:
+            raise RuntimeError("BECCI_SECRET_KEY must be set to a strong production secret (>= 24 chars).")
+        has_active_admin = session.scalars(select(AdminUser).where(AdminUser.active.is_(True))).first() is not None
+        if not settings.admin_password:
+            if not has_active_admin:
+                raise RuntimeError("BECCI_ADMIN_PASSWORD must be configured in production to bootstrap the admin user.")
+            return None
+        return seed_admin_user(session, username=settings.admin_username, password=settings.admin_password)
+
+    # Local development / test: only seed/update when BECCI_ADMIN_PASSWORD is supplied
+    if settings.admin_password:
+        return seed_admin_user(session, username=settings.admin_username, password=settings.admin_password)
+    return None
 
 
 # --------------------------------------------------------------------------- Member Authentication (Isolated from Admin)

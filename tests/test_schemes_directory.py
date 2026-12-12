@@ -43,9 +43,17 @@ def _setup_env(client: TestClient) -> tuple[dict[str, str], dict[str, str]]:
     return {"Authorization": f"Bearer {admin_tok}"}, {"Authorization": f"Bearer {member_tok}"}
 
 
-def test_schemes_directory_full_acceptance_suite(monkeypatch):
+def test_schemes_directory_full_acceptance_suite(monkeypatch, tmp_path):
+    from pathlib import Path
+    from app.config import get_settings
+
+    real_assets_dir = Path("data/scheme_assets")
+    real_before = {p.name for p in real_assets_dir.iterdir() if p.is_file()} if real_assets_dir.exists() else set()
+
+    monkeypatch.setenv("BECCI_SCHEME_ASSETS_DIR", str(tmp_path / "isolated_assets"))
     monkeypatch.setenv("BECCI_ENGINE_API_KEY", "SUPER_SECRET_ENGINE_KEY_999")
     monkeypatch.setenv("BECCI_ENGINE_API_SECRET", "SUPER_SECRET_ENGINE_SECRET_888")
+    get_settings.cache_clear()
 
     client = TestClient(app)
     admin_hdr, member_hdr = _setup_env(client)
@@ -251,3 +259,136 @@ def test_schemes_directory_full_acceptance_suite(monkeypatch):
     )
     assert r_rep.status_code == 200
     assert r_rep.json()["status"] == "received"
+
+    # Verify real data/scheme_assets/ was NEVER modified by tests
+    real_after = {p.name for p in real_assets_dir.iterdir() if p.is_file()} if real_assets_dir.exists() else set()
+    assert real_after == real_before
+    get_settings.cache_clear()
+
+
+def test_all_36_indian_states_and_uts_inference():
+    """Verifies infer_state_codes() across all 28 States + 8 UTs, variants, national, multi-state, and district scope."""
+    from app.schemes_dir.engine_adapter import infer_state_codes
+    from app.schemes_dir.seeds import INDIA_STATES
+
+    subnational = [(code, name) for code, name, kind, _ in INDIA_STATES if kind != "national"]
+    assert len(subnational) == 36, f"Expected 36 Indian states & UTs, found {len(subnational)}"
+
+    # 1. Every single state/UT resolves by exact name and by official ISO code
+    for code, name in subnational:
+        lvl_name, codes_name = infer_state_codes({"name": f"MSME Support Scheme - {name}", "state": name})
+        assert lvl_name == "state" and codes_name == [code], (code, name, lvl_name, codes_name)
+
+        lvl_code, codes_code = infer_state_codes({"name": "Entrepreneur Subsidy", "state": code})
+        assert lvl_code == "state" and codes_code == [code], (code, lvl_code, codes_code)
+
+        lvl_explicit, codes_explicit = infer_state_codes({"name": "Regional Scheme", "state_codes": [code]})
+        assert lvl_explicit == "state" and codes_explicit == [code]
+
+    # 2. Common state-name variants and legacy codes
+    variants = [
+        ("Orissa", "IN-OR"),
+        ("Pondicherry", "IN-PY"),
+        ("NCT of Delhi", "IN-DL"),
+        ("New Delhi", "IN-DL"),
+        ("Jammu & Kashmir", "IN-JK"),
+        ("J&K", "IN-JK"),
+        ("Telangana State", "IN-TG"),
+        ("IN-TS", "IN-TG"),
+        ("IN-OD", "IN-OR"),
+        ("IN-UK", "IN-UT"),
+        ("IN-CG", "IN-CT"),
+        ("Uttaranchal", "IN-UT"),
+        ("Chhatisgarh", "IN-CT"),
+        ("Andaman & Nicobar", "IN-AN"),
+        ("Daman & Diu", "IN-DN"),
+    ]
+    for variant, expected in variants:
+        lvl, codes = infer_state_codes({"name": "State Welfare Scheme", "state": variant})
+        assert lvl == "state" and codes == [expected], (variant, lvl, codes)
+
+    # 3. National schemes remain strictly national (never tagged to all 36 states)
+    for nat in [
+        {"name": "PMEGP – PM Employment Generation Programme", "state": "All India", "geographical_scope": "pan_india"},
+        {"name": "PM Vishwakarma Yojana", "state": "National"},
+        {"name": "Startup India Seed Fund Scheme", "state": ""},
+    ]:
+        lvl, codes = infer_state_codes(nat)
+        assert lvl == "national" and codes == ["IN-ALL"], (nat, lvl, codes)
+
+    # 4. Multi-state applicability
+    lvl_m, codes_m = infer_state_codes({"name": "PM USP Special Scholarship for Jammu Kashmir and Ladakh", "state": "Jammu and Kashmir, Ladakh"})
+    assert lvl_m == "multi_state" and set(codes_m) == {"IN-JK", "IN-LA"}
+
+    lvl_m2, codes_m2 = infer_state_codes({"name": "Deccan Corridor MSME Support", "state_codes": ["IN-TG", "IN-AP", "IN-KA"]})
+    assert lvl_m2 == "multi_state" and codes_m2 == ["IN-TG", "IN-AP", "IN-KA"]
+
+    # 5. District-level applicability preserved
+    lvl_d, codes_d = infer_state_codes({"name": "Warangal Artisan Cluster Grant", "state": "Telangana", "district_ids": ["dist-tg-warangal"]})
+    assert lvl_d == "district" and codes_d == ["IN-TG"]
+
+
+def test_admin_authentication_and_rbac_flow():
+    """Verifies POST /api/admin/auth/login, invalid creds, unauthorized access, member restriction, and expiry/revocation."""
+    import hashlib
+    import hmac
+    import time
+    from app.config import get_settings
+
+    client = TestClient(app)
+    admin_hdr, member_hdr = _setup_env(client)
+
+    # Valid login against canonical backend endpoint
+    r_ok = client.post("/api/admin/auth/login", json={"username": "admin", "password": "TestAdminPassword2026!"})
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["access_token"] and body["role"] == "admin" and body["username"] == "admin"
+
+    # Invalid credentials -> 401
+    r_bad = client.post("/api/admin/auth/login", json={"username": "admin", "password": "WrongPassword999!"})
+    assert r_bad.status_code == 401
+
+    # Unauthorized access -> 401
+    assert client.get("/api/admin/schemes-directory/overview").status_code == 401
+
+    # Ordinary member token cannot access admin endpoints -> 401/403
+    assert client.get("/api/admin/schemes-directory/overview", headers=member_hdr).status_code in (401, 403)
+    assert client.post("/api/admin/schemes-directory/schemes", json={"name": "Member Hack"}, headers=member_hdr).status_code in (401, 403)
+
+    # Valid admin token works
+    tok_hdr = {"Authorization": f"Bearer {body['access_token']}"}
+    assert client.get("/api/admin/schemes-directory/overview", headers=tok_hdr).status_code == 200
+
+    # Expired token -> 401
+    s = get_settings()
+    exp_payload = f"admin|admin|0|{int(time.time()) - 60}"
+    exp_sig = hmac.new(s.secret_key.encode("utf-8"), exp_payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    expired_hdr = {"Authorization": f"Bearer {exp_payload}|{exp_sig}"}
+    r_exp = client.get("/api/admin/schemes-directory/overview", headers=expired_hdr)
+    assert r_exp.status_code == 401
+    assert "expired" in r_exp.json()["detail"].lower()
+
+
+def test_production_secret_hardening(monkeypatch):
+    """Verifies production startup fails fast if secret_key is default or admin password is missing."""
+    import pytest
+    from app.config import get_settings
+    from app.security.auth import bootstrap_admin_user
+
+    # Case 1: Production with default dev secret_key -> fail safely
+    monkeypatch.setenv("BECCI_ENV", "production")
+    monkeypatch.setenv("BECCI_SECRET_KEY", "CHANGE-ME-dev-only-secret")
+    monkeypatch.setenv("BECCI_ADMIN_PASSWORD", "")
+    get_settings.cache_clear()
+    with session_scope() as db:
+        with pytest.raises(RuntimeError, match="BECCI_SECRET_KEY"):
+            bootstrap_admin_user(db)
+
+    # Case 2: Production with strong secret_key and existing active admin -> succeeds without needing password again
+    monkeypatch.setenv("BECCI_SECRET_KEY", "a-very-strong-production-secret-key-64-chars-minimum-value")
+    get_settings.cache_clear()
+    with session_scope() as db:
+        assert bootstrap_admin_user(db) is None
+
+    monkeypatch.setenv("BECCI_ENV", "test")
+    get_settings.cache_clear()

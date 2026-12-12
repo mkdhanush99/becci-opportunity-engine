@@ -151,23 +151,222 @@ def infer_categories(record: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys(cats))
 
 
+from app.schemes_dir.seeds import INDIA_STATES
+
+
+# Authoritative lookup built from INDIA_STATES (28 States + 8 UTs + IN-ALL)
+_VALID_STATE_CODES: set[str] = {code for code, _, _, _ in INDIA_STATES}
+
+# Official/legacy ISO & postal code aliases -> canonical ISO 3166-2:IN code
+_STATE_CODE_ALIASES: dict[str, str] = {
+    "IN-TS": "IN-TG",
+    "TS": "IN-TG",
+    "TG": "IN-TG",
+    "AP": "IN-AP",
+    "AN": "IN-AN",
+    "AR": "IN-AR",
+    "AS": "IN-AS",
+    "BR": "IN-BR",
+    "CH": "IN-CH",
+    "CG": "IN-CT",
+    "IN-CG": "IN-CT",
+    "CT": "IN-CT",
+    "DN": "IN-DN",
+    "DD": "IN-DN",
+    "IN-DD": "IN-DN",
+    "DNHDD": "IN-DN",
+    "DL": "IN-DL",
+    "GA": "IN-GA",
+    "GJ": "IN-GJ",
+    "HR": "IN-HR",
+    "HP": "IN-HP",
+    "JK": "IN-JK",
+    "J&K": "IN-JK",
+    "JH": "IN-JH",
+    "KA": "IN-KA",
+    "KL": "IN-KL",
+    "LA": "IN-LA",
+    "LD": "IN-LD",
+    "MP": "IN-MP",
+    "MH": "IN-MH",
+    "MN": "IN-MN",
+    "ML": "IN-ML",
+    "MZ": "IN-MZ",
+    "NL": "IN-NL",
+    "OD": "IN-OR",
+    "IN-OD": "IN-OR",
+    "OR": "IN-OR",
+    "PY": "IN-PY",
+    "PB": "IN-PB",
+    "RJ": "IN-RJ",
+    "SK": "IN-SK",
+    "TN": "IN-TN",
+    "TR": "IN-TR",
+    "UP": "IN-UP",
+    "UK": "IN-UT",
+    "IN-UK": "IN-UT",
+    "UT": "IN-UT",
+    "WB": "IN-WB",
+}
+
+# Common state/UT name variants -> canonical code
+_STATE_NAME_VARIANTS: dict[str, str] = {
+    "telangana state": "IN-TG",
+    "andhra": "IN-AP",
+    "ap obmms": "IN-AP",
+    "andaman & nicobar": "IN-AN",
+    "andaman and nicobar": "IN-AN",
+    "andaman & nicobar islands": "IN-AN",
+    "chhatisgarh": "IN-CT",
+    "dadra & nagar haveli": "IN-DN",
+    "dadra and nagar haveli": "IN-DN",
+    "daman & diu": "IN-DN",
+    "daman and diu": "IN-DN",
+    "dadra & nagar haveli and daman & diu": "IN-DN",
+    "nct of delhi": "IN-DL",
+    "new delhi": "IN-DL",
+    "jammu & kashmir": "IN-JK",
+    "jammu kashmir": "IN-JK",
+    "orissa": "IN-OR",
+    "pondicherry": "IN-PY",
+    "uttaranchal": "IN-UT",
+    "tamilnadu": "IN-TN",
+    "westbengal": "IN-WB",
+    "uttarpradesh": "IN-UP",
+    "madhyapradesh": "IN-MP",
+    "himachalpradesh": "IN-HP",
+    "arunachalpradesh": "IN-AR",
+}
+
+# Precompile word-boundary patterns from authoritative INDIA_STATES + variants (longest first)
+def _build_state_patterns() -> list[tuple[re.Pattern[str], str]]:
+    entries: list[tuple[str, str]] = []
+    for code, name, kind, _ in INDIA_STATES:
+        if kind == "national":
+            continue
+        entries.append((name.lower(), code))
+    for variant, code in _STATE_NAME_VARIANTS.items():
+        entries.append((variant.lower(), code))
+    entries.sort(key=lambda x: len(x[0]), reverse=True)
+    return [(re.compile(rf"(?<![a-z0-9]){re.escape(phrase)}(?![a-z0-9])", re.I), code) for phrase, code in entries]
+
+
+_STATE_NAME_PATTERNS: list[tuple[re.Pattern[str], str]] = _build_state_patterns()
+_NATIONAL_MARKERS = {"all india", "pan india", "pan_india", "national", "central", "central government", "india", "in-all"}
+
+
+def _normalize_single_state_token(token: str) -> str | None:
+    raw = (token or "").strip()
+    if not raw:
+        return None
+    upper = raw.upper()
+    if upper in _VALID_STATE_CODES:
+        return upper
+    if upper in _STATE_CODE_ALIASES:
+        return _STATE_CODE_ALIASES[upper]
+    low = re.sub(r"[_]+", " ", raw.lower()).strip()
+    if low in _NATIONAL_MARKERS:
+        return "IN-ALL"
+    for pat, code in _STATE_NAME_PATTERNS:
+        if pat.search(low):
+            return code
+    return None
+
+
+def _extract_states_from_text(text: str) -> list[str]:
+    if not text:
+        return []
+    found: list[str] = []
+    norm = re.sub(r"[_]+", " ", text)
+    # Match explicit IN-XX codes first
+    for m in re.finditer(r"\b(IN-[A-Z]{2,3})\b", norm.upper()):
+        code = _normalize_single_state_token(m.group(1))
+        if code and code != "IN-ALL" and code not in found:
+            found.append(code)
+    # Match full names and known variants using word boundaries
+    for pat, code in _STATE_NAME_PATTERNS:
+        if pat.search(norm) and code not in found:
+            found.append(code)
+    return found
+
+
 def infer_state_codes(record: dict[str, Any]) -> tuple[str, list[str]]:
-    """Maps geographic metadata to reusable India-wide state codes (IN-TG, IN-AP, IN-ALL, etc.)."""
-    explicit_states = record.get("state_codes") or []
+    """Maps geographic metadata to reusable India-wide state codes using authoritative INDIA_STATES.
+
+    - Supports all 28 Indian States + 8 Union Territories (36 sub-national jurisdictions) + IN-ALL.
+    - Preserves national schemes as ("national", ["IN-ALL"]) without falsely tagging states.
+    - Supports multi-state schemes ("multi_state", [code1, code2, ...]).
+    - Preserves district-level applicability ("district", [...]) when district_ids/district is set.
+    """
+    has_district = bool(record.get("district_ids") or record.get("district"))
+
+    explicit_states = record.get("state_codes") or record.get("states") or []
+    if isinstance(explicit_states, str):
+        explicit_states = [p.strip() for p in re.split(r"[,;/]+", explicit_states) if p.strip()]
     if explicit_states:
-        geo_level = record.get("geo_level") or ("national" if "IN-ALL" in explicit_states else ("multi_state" if len(explicit_states) > 1 else "state"))
-        return geo_level, list(dict.fromkeys(explicit_states))
+        resolved: list[str] = []
+        for tok in explicit_states:
+            code = _normalize_single_state_token(str(tok))
+            if code and code not in resolved:
+                resolved.append(code)
+        if resolved:
+            if "IN-ALL" in resolved and len(resolved) == 1:
+                return "national", ["IN-ALL"]
+            resolved = [c for c in resolved if c != "IN-ALL"] or ["IN-ALL"]
+            if resolved == ["IN-ALL"]:
+                return "national", ["IN-ALL"]
+            geo_level = record.get("geo_level") or (
+                "district" if has_district else ("multi_state" if len(resolved) > 1 else "state")
+            )
+            return geo_level, resolved
 
-    raw_state = (record.get("state") or "").strip().lower()
-    raw_scope = (record.get("geographical_scope") or "").strip().lower()
-    title_low = (record.get("name") or "").lower()
+    raw_state = (record.get("state") or "").strip()
+    raw_scope = (record.get("geographical_scope") or "").strip()
+    title = (record.get("name") or "").strip()
 
-    if raw_scope == "telangana" or "telangana" in raw_state or "telangana" in title_low:
-        return "state", ["IN-TG"]
-    if raw_scope == "andhra_pradesh" or "andhra" in raw_state or "andhra pradesh" in title_low or "ap obmms" in title_low:
-        return "state", ["IN-AP"]
-    if "jammu" in title_low and "ladakh" in title_low:
-        return "multi_state", ["IN-JK", "IN-LA"]
+    # Check explicit state / geographical_scope fields first
+    if raw_state:
+        upper_raw = raw_state.upper()
+        if upper_raw in _VALID_STATE_CODES or upper_raw in _STATE_CODE_ALIASES:
+            direct_code = upper_raw if upper_raw in _VALID_STATE_CODES else _STATE_CODE_ALIASES[upper_raw]
+            if direct_code != "IN-ALL":
+                geo_level = "district" if has_district else "state"
+                return geo_level, [direct_code]
+        # Handle comma/slash/'and' separated multi-state strings in state field
+        parts = [p.strip() for p in re.split(r"[,;/]|\band\b|\&", raw_state, flags=re.I) if p.strip()]
+        from_parts: list[str] = []
+        for part in parts:
+            c = _normalize_single_state_token(part)
+            if c and c not in from_parts:
+                from_parts.append(c)
+        # Also run phrase extraction on full raw_state (e.g. "Jammu and Kashmir", "Andaman and Nicobar Islands")
+        from_full = _extract_states_from_text(raw_state)
+        merged = list(dict.fromkeys([c for c in from_full + from_parts if c != "IN-ALL"]))
+        if merged:
+            geo_level = "district" if has_district else ("multi_state" if len(merged) > 1 else "state")
+            return geo_level, merged
+        if raw_state.lower() in _NATIONAL_MARKERS:
+            # Explicit national state field — only override if title explicitly names regional states like J&K/Ladakh
+            title_states = _extract_states_from_text(title)
+            if title_states and raw_scope.lower() not in ("pan_india", "national"):
+                return ("multi_state" if len(title_states) > 1 else "state"), title_states
+            return "national", ["IN-ALL"]
+
+    if raw_scope:
+        scope_low = re.sub(r"[_]+", " ", raw_scope.lower()).strip()
+        if scope_low in _NATIONAL_MARKERS:
+            return "national", ["IN-ALL"]
+        from_scope = _extract_states_from_text(raw_scope)
+        if from_scope:
+            geo_level = "district" if has_district else ("multi_state" if len(from_scope) > 1 else "state")
+            return geo_level, from_scope
+
+    # Fallback: infer from scheme title (strict word-boundary matching; never matches national schemes)
+    from_title = _extract_states_from_text(title)
+    if from_title:
+        geo_level = "district" if has_district else ("multi_state" if len(from_title) > 1 else "state")
+        return geo_level, from_title
+
     return "national", ["IN-ALL"]
 
 

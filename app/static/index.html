@@ -354,11 +354,16 @@
     let selectedOppId = null;
 
     async function loginAdmin() {
+      if (currentAdminToken) return;
+      const username = window.prompt('Admin username:', 'admin');
+      if (!username) return;
+      const password = window.prompt('Admin password:');
+      if (!password) return;
       try {
         const res = await fetch('/api/admin/auth/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username: 'admin', password: 'BecciAdmin2026!' })
+          body: JSON.stringify({ username, password })
         });
         if (res.ok) {
           const data = await res.json();

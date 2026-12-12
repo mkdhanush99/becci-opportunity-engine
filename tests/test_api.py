@@ -51,7 +51,7 @@ def test_public_never_exposes_unpublished():
 
 def test_admin_auth_and_publish_flow():
     # 1. Login
-    login_res = client.post("/api/admin/auth/login", json={"username": "admin", "password": "BecciAdmin2026!"})
+    login_res = client.post("/api/admin/auth/login", json={"username": "admin", "password": "TestAdminPassword2026!"})
     assert login_res.status_code == 200
     token = login_res.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}

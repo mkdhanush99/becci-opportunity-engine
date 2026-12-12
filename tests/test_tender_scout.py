@@ -311,7 +311,7 @@ def test_tender_public_and_admin_apis_and_migrations():
     assert "002_phase2_tender_details" in versions
 
     # Login as admin
-    login_res = client.post("/api/admin/auth/login", json={"username": "admin", "password": "BecciAdmin2026!"})
+    login_res = client.post("/api/admin/auth/login", json={"username": "admin", "password": "TestAdminPassword2026!"})
     assert login_res.status_code == 200
     token = login_res.json()["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
