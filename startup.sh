@@ -24,4 +24,5 @@ elif [ -f /home/data/becci.db ] && [ -f ./data/becci.db ]; then
   fi
 fi
 
+python -c "import multipart" 2>/dev/null || python -m pip install --no-cache-dir -q "python-multipart>=0.0.12"
 python -m uvicorn main:app --host 0.0.0.0 --port 8000
